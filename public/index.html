@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <title>Socket.IO Chat Demo</title>
+    <script src="https://cdn.socket.io/4.7.2/socket.io.min.js"></script>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 900px;
+        margin: 1rem auto;
+      }
+      #rooms {
+        display: flex;
+        gap: 8px;
+        margin-bottom: 8px;
+      }
+      .room {
+        padding: 6px 10px;
+        border: 1px solid #ddd;
+        border-radius: 6px;
+        cursor: pointer;
+      }
+      .room.active {
+        background: #eef;
+      }
+      #messages {
+        border: 1px solid #ddd;
+        height: 300px;
+        overflow: auto;
+        padding: 8px;
+      }
+      #message-input {
+        width: 100%;
+        box-sizing: border-box;
+      }
+      .msg {
+        margin-bottom: 8px;
+      }
+      .meta {
+        font-size: 0.85em;
+        color: #666;
+      }
+      .mine {
+        font-weight: 600;
+      }
+      button.small {
+        font-size: 0.8em;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Socket.IO Chat Demo</h1>
+
+    <div id="auth">
+      <input id="username" placeholder="username" />
+      <input id="password" placeholder="password" type="password" />
+      <button id="signup">Sign Up</button>
+      <button id="signin">Sign In</button>
+      <div id="tokenArea" style="margin-top: 8px"></div>
+    </div>
+
+    <hr />
+    <div>
+      <div id="rooms"></div>
+      <div id="messages"></div>
+      <div style="margin-top: 8px">
+        <input id="message-input" placeholder="Type a message..." />
+        <button id="send">Send</button>
+      </div>
+    </div>
+
+    <script>
+      const api = (path, opts = {}) =>
+        fetch(
+          "http://localhost:3000" + path,
+          Object.assign(
+            { headers: { "Content-Type": "application/json" } },
+            opts
+          )
+        ).then((r) => r.json());
+      let token = null;
+      let socket = null;
+      let currentRoom = null;
+
+      const usernameInput = document.getElementById("username");
+      const passwordInput = document.getElementById("password");
+      const signupBtn = document.getElementById("signup");
+      const signinBtn = document.getElementById("signin");
+      const tokenArea = document.getElementById("tokenArea");
+      const roomsDiv = document.getElementById("rooms");
+      const messagesDiv = document.getElementById("messages");
+      const messageInput = document.getElementById("message-input");
+      const sendBtn = document.getElementById("send");
+
+      function setToken(t) {
+        token = t;
+        tokenArea.textContent = token
+          ? "Token: " + token.slice(0, 40) + "..."
+          : "";
+        if (socket) socket.disconnect();
+        if (token) connectSocket();
+      }
+
+      signupBtn.onclick = async () => {
+        const u = usernameInput.value.trim();
+        const p = passwordInput.value;
+        const res = await api("/signup", {
+          method: "POST",
+          body: JSON.stringify({ username: u, password: p }),
+        });
+        if (res.token) setToken(res.token);
+        else alert(JSON.stringify(res));
+        await loadRooms();
+      };
+      signinBtn.onclick = async () => {
+        const u = usernameInput.value.trim();
+        const p = passwordInput.value;
+        const res = await api("/signin", {
+          method: "POST",
+          body: JSON.stringify({ username: u, password: p }),
+        });
+        if (res.token) setToken(res.token);
+        else alert(JSON.stringify(res));
+        await loadRooms();
+      };
+
+      async function loadRooms() {
+        const rooms = await api("/rooms");
+        roomsDiv.innerHTML = "";
+        rooms.forEach((r) => {
+          const el = document.createElement("div");
+          el.className = "room";
+          el.textContent = r.name;
+          el.onclick = () => selectRoom(r.id, el);
+          roomsDiv.appendChild(el);
+        });
+      }
+
+      async function selectRoom(id, el) {
+        currentRoom = id;
+        Array.from(roomsDiv.children).forEach((c) =>
+          c.classList.remove("active")
+        );
+        el.classList.add("active");
+        // join via socket
+        if (socket && token)
+          socket.emit("room:join", id, (res) => {
+            if (res && res.error) alert(res.error);
+          });
+        // fetch messages
+        const msgs = await api("/rooms/" + id + "/messages");
+        renderMessages(msgs);
+      }
+
+      function renderMessages(msgs) {
+        messagesDiv.innerHTML = "";
+        msgs.forEach((m) => appendMessage(m));
+      }
+
+      function appendMessage(m) {
+        const div = document.createElement("div");
+        div.className = "msg";
+        const mine = token && m.username === parseToken(token).username;
+        div.innerHTML = `\n        <div><span class="meta ${
+          mine ? "mine" : ""
+        }">${m.username}</span> <small class="meta">${
+          m.created_at
+        }</small></div>\n        <div>${escapeHtml(m.content)}</div>\n      `;
+        if (mine) {
+          const del = document.createElement("button");
+          del.textContent = "Delete";
+          del.className = "small";
+          del.onclick = () => {
+            socket.emit("message:delete", { messageId: m.id }, (res) => {
+              if (res && res.error) alert(res.error);
+            });
+          };
+          div.appendChild(del);
+        }
+        messagesDiv.appendChild(div);
+        messagesDiv.scrollTop = messagesDiv.scrollHeight;
+      }
+
+      sendBtn.onclick = () => {
+        const content = messageInput.value.trim();
+        if (!content || !currentRoom)
+          return alert("Select a room and type a message");
+        socket.emit("message:send", { roomId: currentRoom, content }, (res) => {
+          if (res && res.error) return alert(res.error);
+          messageInput.value = "";
+        });
+      };
+
+      function connectSocket() {
+        socket = io("http://localhost:3000/", { auth: { token } });
+        socket.on("connect_error", (err) => {
+          console.error("connect_error", err);
+          alert(err.message);
+        });
+        socket.on("connect", () => console.log("connected", socket.id));
+        socket.on("message:new", (m) => {
+          // if message belongs to current room, append
+          if (m.room_id === currentRoom) appendMessage(m);
+        });
+        socket.on("message:deleted", ({ id }) => {
+          // fallback: reload messages
+          if (currentRoom)
+            api("/rooms/" + currentRoom + "/messages").then(renderMessages);
+        });
+      }
+
+      // small helpers
+      function escapeHtml(s) {
+        return s.replace(
+          /[&<>\"']/g,
+          (c) =>
+            ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;",
+            }[c])
+        );
+      }
+      function parseToken(t) {
+        try {
+          const payload = JSON.parse(atob(t.split(".")[1]));
+          return payload;
+        } catch (e) {
+          return {};
+        }
+      }
+
+      // init
+      loadRooms();
+    </script>
+  </body>
+</html>
